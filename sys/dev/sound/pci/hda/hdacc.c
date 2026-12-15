@@ -39,6 +39,7 @@
 #include <dev/sound/pcm/sound.h>
 
 #include <sys/ctype.h>
+#include <sys/taskqueue.h>
 
 #include <dev/sound/pci/hda/hda_reg.h>
 #include <dev/sound/pci/hda/hdac.h>
@@ -58,7 +59,16 @@ struct hdacc_softc {
 	device_t	tags[64];
 	int		fgcnt;
 	struct hdacc_fg	*fgs;
+	struct timeout_task recover_task;
+	int		recover_delay;	/* ms, 0 = disabled */
+	int		recover_count;
 };
+
+/*
+ * Default delay between a codec power loss indication and the function
+ * group re-initialization, in milliseconds.
+ */
+#define HDACC_RECOVER_DELAY	6000
 
 #define hdacc_lock(codec)	mtx_lock((codec)->lock)
 #define hdacc_unlock(codec)	mtx_unlock((codec)->lock)
@@ -422,13 +432,69 @@ static const struct {
 	{ HDA_CODEC_VTXXXX, 0,		"VIA" },
 };
 
+/*
+ * Deferred recovery from a codec power loss.
+ *
+ * A codec living in a power domain we do not control (for example the
+ * Intel HDMI/DP codec inside the GPU display power well, which the
+ * graphics driver switches off while the display sleeps) comes back with
+ * all of its widget state reset, and stays silent until it is programmed
+ * again.  hdacc_unsol_intr() schedules this task when it sees the mark
+ * such a power cycle leaves on the link.  Reprogram the function groups
+ * through the same path a system suspend/resume cycle takes: stop running
+ * streams, power the function group up, commit the widget configuration
+ * and restart the streams.
+ *
+ * The work is deliberately deferred instead of done at once (or at the next
+ * stream start), so that the codec is not accessed while the graphics
+ * driver is still in the middle of bringing the display back up.
+ */
+static void
+hdacc_recover_task(void *arg, int pending __unused)
+{
+	struct hdacc_softc *codec = arg;
+	device_t dev = codec->dev;
+	uint32_t id;
+
+	bus_topo_lock();
+	if (!device_is_attached(dev) || device_is_suspended(dev)) {
+		bus_topo_unlock();
+		return;
+	}
+	hdacc_lock(codec);
+	if (codec->recover_delay == 0) {
+		hdacc_unlock(codec);
+		bus_topo_unlock();
+		return;
+	}
+	/* Do not start if the codec is (still, or again) powered off. */
+	id = hda_command(dev,
+	    HDA_CMD_GET_PARAMETER(0, 0x0, HDA_PARAM_VENDOR_ID));
+	hdacc_unlock(codec);
+	if (id == HDA_INVALID) {
+		device_printf(dev, "CODEC is not responding, "
+		    "function groups not re-initialized\n");
+		bus_topo_unlock();
+		return;
+	}
+	codec->recover_count++;
+	device_printf(dev, "CODEC lost power, "
+	    "re-initializing function groups (#%d)\n", codec->recover_count);
+	bus_generic_suspend(dev);
+	bus_generic_resume(dev);
+	bus_topo_unlock();
+}
+
 static int
 hdacc_suspend(device_t dev)
 {
+	struct hdacc_softc *codec = device_get_softc(dev);
 
 	HDA_BOOTHVERBOSE(
 		device_printf(dev, "Suspend...\n");
 	);
+	/* The resume will re-initialize everything anyway. */
+	taskqueue_cancel_timeout(taskqueue_thread, &codec->recover_task, NULL);
 	bus_generic_suspend(dev);
 	HDA_BOOTHVERBOSE(
 		device_printf(dev, "Suspend done\n");
@@ -495,6 +561,9 @@ hdacc_attach(device_t dev)
 	codec->lock = HDAC_GET_MTX(device_get_parent(dev), dev);
 	codec->dev = dev;
 	codec->cad = cad;
+	codec->recover_delay = HDACC_RECOVER_DELAY;
+	TIMEOUT_TASK_INIT(taskqueue_thread, &codec->recover_task, 0,
+	    hdacc_recover_task, codec);
 
 	hdacc_lock(codec);
 	subnode = hda_command(dev,
@@ -532,6 +601,16 @@ hdacc_attach(device_t dev)
 		device_set_ivars(child, &codec->fgs[n]);
 	}
 
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "recover_delay", CTLFLAG_RWTUN, &codec->recover_delay, 0,
+	    "Delay (ms) before function groups are re-initialized after "
+	    "a CODEC power loss, 0 to disable");
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "recover_count", CTLFLAG_RD, &codec->recover_count, 0,
+	    "Number of re-initializations after a CODEC power loss");
+
 	bus_attach_children(dev);
 
 	return (0);
@@ -545,6 +624,11 @@ hdacc_detach(device_t dev)
 
 	if ((error = bus_generic_detach(dev)) != 0)
 		return (error);
+	/* Stop hdacc_unsol_intr() from scheduling the task, then drain it. */
+	hdacc_lock(codec);
+	codec->recover_delay = 0;
+	hdacc_unlock(codec);
+	taskqueue_drain_timeout(taskqueue_thread, &codec->recover_task);
 	free(codec->fgs, M_HDACC);
 	return (0);
 }
@@ -745,11 +829,24 @@ hdacc_unsol_intr(device_t dev, uint32_t resp)
 	int tag;
 
 	tag = resp >> 26;
-	if ((child = codec->tags[tag]) != NULL)
+	if ((child = codec->tags[tag]) != NULL && resp != HDA_INVALID)
 		HDAC_UNSOL_INTR(child, resp);
 	else
 		device_printf(codec->dev, "Unexpected unsolicited "
 		    "response with tag %d: %08x\n", tag, resp);
+
+	/*
+	 * No CODEC sends an unsolicited response of all ones.  It is what
+	 * the controller clocks in when the CODEC's SDI line floats while
+	 * the CODEC is powered off or on behind our back.  Whatever state
+	 * the CODEC had is likely gone, so schedule its re-initialization.
+	 * Every new event restarts the timeout.
+	 */
+	if (resp == HDA_INVALID && codec->recover_delay > 0) {
+		taskqueue_enqueue_timeout_sbt(taskqueue_thread,
+		    &codec->recover_task, codec->recover_delay * SBT_1MS,
+		    0, 0);
+	}
 }
 
 static void
